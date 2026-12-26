@@ -20,7 +20,9 @@ Notă: folosește-l pe rețeaua ta sau cu permisiune. Nu scanează porturi
 """
 
 import argparse
+import ipaddress
 import socket
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import time
 from datetime import datetime
@@ -56,6 +58,95 @@ def verifica(host, port, timeout=2.0):
         return False, None
 
 
+PORTURI_CUNOSCUTE = {
+    21: "FTP", 22: "SSH", 23: "Telnet", 53: "DNS", 80: "HTTP",
+    443: "HTTPS", 445: "SMB", 631: "Print", 1883: "MQTT",
+    3389: "RDP", 5000: "NAS/Web", 8008: "Chromecast", 8080: "HTTP-alt",
+    8123: "HomeAssistant", 9100: "Print", 32400: "Plex",
+}
+
+
+def ip_local():
+    """IP-ul tău în rețeaua locală, fără să trimită trafic real."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def mac_din_arp():
+    """Citește tabela ARP (dacă sistemul permite) -> {ip: mac}."""
+    rezultat = {}
+    try:
+        with open("/proc/net/arp", encoding="utf-8") as f:
+            linii = f.readlines()[1:]
+        for linie in linii:
+            parti = linie.split()
+            if len(parti) >= 4 and parti[3] != "00:00:00:00:00:00":
+                rezultat[parti[0]] = parti[3]
+    except OSError:
+        pass
+    return rezultat
+
+
+def sondeaza(ip):
+    """Verifică porturile cunoscute pe un IP. Returnează lista celor deschise."""
+    deschise = []
+    for port in PORTURI_CUNOSCUTE:
+        online, _ = verifica(str(ip), port, timeout=0.35)
+        if online:
+            deschise.append(port)
+    return deschise
+
+
+def descopera_dispozitive(retea_text=None):
+    """Descoperă dispozitivele din rețeaua locală (a ta!). Fără root."""
+    if retea_text:
+        retea = ipaddress.ip_network(retea_text, strict=False)
+    else:
+        ip = ip_local()
+        if not ip:
+            print(f"{ROSU}Nu am putut afla IP-ul local. Dă rețeaua manual, "
+                  f"ex: --dispozitive 192.168.1.0/24{RESET}")
+            return 1
+        retea = ipaddress.ip_network(f"{ip}/24", strict=False)
+        print(f"IP-ul tău local: {VERDE}{ip}{RESET}")
+
+    gazde = list(retea.hosts())
+    print(f"Scanez {retea} ({len(gazde)} adrese) pe porturile cunoscute… "
+          f"poate dura ~30-60s.\n")
+    macuri = mac_din_arp()
+    gasite = []
+
+    with ThreadPoolExecutor(max_workers=64) as executor:
+        rezultate = executor.map(sondeaza, gazde)
+        for ip, porturi in zip(gazde, rezultate):
+            if porturi:
+                gasite.append((str(ip), porturi))
+
+    if not gasite:
+        print("Niciun dispozitiv găsit cu porturi cunoscute deschise.")
+        print("Unele dispozitive (telefoane) nu răspund pe niciun port — normal.")
+        return 0
+
+    print(f"{VERDE}Dispozitive găsite: {len(gasite)}{RESET}\n")
+    for ip, porturi in gasite:
+        try:
+            nume = socket.gethostbyaddr(ip)[0]
+        except OSError:
+            nume = "—"
+        servicii = ", ".join(f"{p}/{PORTURI_CUNOSCUTE[p]}" for p in porturi)
+        mac = macuri.get(ip, "—")
+        print(f"  {VERDE}{ip:<15}{RESET} {nume:<28} MAC: {mac}")
+        print(f"  {'':<15} porturi deschise: {servicii}")
+    print("\nNotă: telefoanele/tabletele apar doar dacă au un serviciu pornit.")
+    return 0
+
+
 def acum():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -75,7 +166,12 @@ def main():
     parser.add_argument("--timeout", type=float, default=2.0, help="Timeout per gazdă, secunde (implicit 2)")
     parser.add_argument("--log", default="monitor_retea.log", help="Fișier jurnal (implicit monitor_retea.log; '-' = fără jurnal)")
     parser.add_argument("--o-data", action="store_true", help="Verifică o singură dată și ieși")
+    parser.add_argument("--dispozitive", nargs="?", const="", metavar="RETEA",
+                        help="Descoperă dispozitivele din rețeaua locală (opțional: 192.168.1.0/24)")
     args = parser.parse_args()
+
+    if args.dispozitive is not None:
+        return descopera_dispozitive(args.dispozitive or None)
 
     gazde = [parseaza_gazda(g) for g in (args.gazde or GAZDE_IMPLICITE)]
     log = None if args.log == "-" else args.log
